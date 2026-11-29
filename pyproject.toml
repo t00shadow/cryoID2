@@ -66,6 +66,7 @@ packages = [
     "H_Backbone_tracing",
     "H_Backbone_tracing.common",
     "H_Backbone_tracing.protein",
+    "H_Backbone_tracing.protein_patch",
     "H_Backbone_tracing.rna",
     "I_Structure_fitting",
     "I_Structure_fitting.protein",

@@ -4,7 +4,7 @@ import csv
 import json
 import re
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Literal
 
 import mrcfile
 import numpy as np
@@ -13,6 +13,12 @@ from cryoid_pipeline.models import PredictionBundle, QueryBundle
 ProgressCallback = Callable[[str], None]
 PROTEIN_CODES = ("G", "P", "L", "K", "Y", "W")
 DEFAULT_MIN_TRACE_LENGTH = 10
+# Developer-only backend switch; use "protein_patch" to run the copied tracer.
+PROTEIN_TRACING_IMPLEMENTATION: Literal["protein", "protein_patch"] = "protein_patch"
+# Developer-only mask switch; False sends the clustered PDB directly to tracing.
+PROTEIN_MASKING_ENABLED = False
+PROTEIN_PATCH_MAX_PIECE_SIZE = 30
+PROTEIN_PATCH_SPLIT_STRATEGY = "best_parts"
 
 
 def _natural_key(path: Path) -> list[object]:
@@ -134,12 +140,17 @@ def run_protein_query_generation(
     run_dir: Path,
     progress: ProgressCallback,
     min_trace_length: int = DEFAULT_MIN_TRACE_LENGTH,
+    masking_enabled: bool | None = None,
 ) -> QueryBundle:
     if isinstance(min_trace_length, bool) or int(min_trace_length) != min_trace_length:
         raise ValueError("Protein minimum trace length must be a whole number.")
     min_trace_length = int(min_trace_length)
     if min_trace_length < 1:
         raise ValueError("Protein minimum trace length must be at least 1.")
+    if masking_enabled is None:
+        masking_enabled = PROTEIN_MASKING_ENABLED
+    if not isinstance(masking_enabled, bool):
+        raise ValueError("masking_enabled must be a bool or None.")
     key_map, scaffold_map, residue_maps = validate_protein_prediction_bundle(bundle)
     identification_dir = run_dir / "tmp"
     tracing_root = identification_dir / "tracing"
@@ -174,39 +185,72 @@ def run_protein_query_generation(
         return _no_fragment_queries(tracing_root, min_trace_length, "clustering produced no C-alpha positions", [], progress)
     clustered_pdb = _require_file(clustered_pdb, "clustered C-alpha PDB")
 
-    progress("Protein identification: masking predicted helix C-alpha positions.")
-    from H_Backbone_tracing.protein.masking import mask_and_save_pdb
+    masked_pdb: Path | None = None
+    tracing_pdb = clustered_pdb
+    if masking_enabled:
+        progress("Protein identification: masking predicted helix C-alpha positions.")
+        from H_Backbone_tracing.protein.masking import mask_and_save_pdb
 
-    masked_pdb = mask_and_save_pdb(
-        pdb_file=clustered_pdb,
-        mrc_file=scaffold_map,
-        output_dir=masking_dir,
-        output_name="E1_D3_ca_clustered_then_masked",
-        mask_threshold=0.7,
-        radius=1.5,
-        percent=0.5,
-        timestamp=False,
-        verbose=False,
-    )
-    if masked_pdb is None:
-        return _no_fragment_queries(tracing_root, min_trace_length, "helix masking removed all C-alpha positions", [clustered_pdb], progress)
-    masked_pdb = _require_file(Path(masked_pdb), "helix-masked C-alpha PDB")
+        masked_result = mask_and_save_pdb(
+            pdb_file=clustered_pdb,
+            mrc_file=scaffold_map,
+            output_dir=masking_dir,
+            output_name="E1_D3_ca_clustered_then_masked",
+            mask_threshold=0.7,
+            radius=1.5,
+            percent=0.5,
+            timestamp=False,
+            verbose=False,
+        )
+        if masked_result is None:
+            return _no_fragment_queries(
+                tracing_root,
+                min_trace_length,
+                "helix masking removed all C-alpha positions",
+                [clustered_pdb],
+                progress,
+            )
+        masked_pdb = _require_file(Path(masked_result), "helix-masked C-alpha PDB")
+        tracing_pdb = masked_pdb
+    else:
+        progress("Protein identification: masking disabled; using unmasked clustered C-alpha positions.")
 
-    progress("Protein identification: tracing degree-limited backbone components.")
-    from H_Backbone_tracing.protein.tracing import trace_backbone_components
+    progress(f"Protein identification: tracing degree-limited backbone components using {PROTEIN_TRACING_IMPLEMENTATION} tracer.")
+    if PROTEIN_TRACING_IMPLEMENTATION == "protein":
+        from H_Backbone_tracing.protein.tracing import trace_backbone_components
 
-    trace_backbone_components(
-        clustered_pdb_path=str(masked_pdb),
-        scaffold_path=str(scaffold_map),
-        scaffold_threshold=0.97,
-        scaffold_cylinder_radius=1.0,
-        max_distance=5.0,
-        max_degree=2,
-        min_component_size=min_trace_length,
-        graph_output_dir=str(tracing_dir),
-        components_output_dir=str(components_dir),
-        verbose=True,
-    )
+        trace_backbone_components(
+            clustered_pdb_path=str(tracing_pdb),
+            scaffold_path=str(scaffold_map),
+            scaffold_threshold=0.97,
+            scaffold_cylinder_radius=1.0,
+            max_distance=5.0,
+            max_degree=2,
+            min_component_size=min_trace_length,
+            graph_output_dir=str(tracing_dir),
+            components_output_dir=str(components_dir),
+            verbose=True,
+        )
+    elif PROTEIN_TRACING_IMPLEMENTATION == "protein_patch":
+        from H_Backbone_tracing.protein_patch import trace_backbone_components
+
+        trace_backbone_components(
+            clustered_pdb_path=str(tracing_pdb),
+            scaffold_path=str(scaffold_map),
+            scaffold_threshold=0.97,
+            scaffold_cylinder_radius=1.0,
+            max_distance=5.0,
+            max_degree=2,
+            min_component_size=min_trace_length,
+            graph_output_dir=str(tracing_dir),
+            components_output_dir=str(components_dir),
+            verbose=True,
+            max_piece_size=PROTEIN_PATCH_MAX_PIECE_SIZE,
+            min_piece_size=min_trace_length,
+            split_strategy=PROTEIN_PATCH_SPLIT_STRATEGY,
+        )
+    else:
+        raise ValueError(f"Unsupported protein tracing implementation: {PROTEIN_TRACING_IMPLEMENTATION!r}")
     component_paths = sorted(components_dir.glob("cc_*.pdb"), key=_natural_key)
     filter_path = tracing_dir / "trace_length_filter.json"
     length_filter = json.loads(filter_path.read_text(encoding="utf-8"))
@@ -217,7 +261,14 @@ def run_protein_query_generation(
             f"and retaining all {len(component_paths)} available component(s)."
         )
     if not component_paths:
-        return _no_fragment_queries(tracing_root, min_trace_length, "tracing produced no components", [clustered_pdb, masked_pdb], progress)
+        tracing_inputs = [clustered_pdb, *([masked_pdb] if masked_pdb is not None else [])]
+        return _no_fragment_queries(
+            tracing_root,
+            min_trace_length,
+            "tracing produced no components",
+            tracing_inputs,
+            progress,
+        )
 
     progress(f"Protein identification: assigning six-class residues to {len(component_paths)} trace(s).")
     sequences, matrix_path = _sample_protein_residues(
@@ -236,7 +287,7 @@ def run_protein_query_generation(
 
     output_files = [
         clustered_pdb,
-        masked_pdb,
+        *([masked_pdb] if masked_pdb is not None else []),
         tracing_dir / "superset_graph.pdb",
         tracing_dir / "superset_graph_degree_limited.pdb",
         filter_path,
@@ -247,4 +298,9 @@ def run_protein_query_generation(
     ]
     output_files = [path.resolve() for path in output_files if path.is_file()]
     progress(f"Protein identification: wrote {len(ordered_components)} query sequence(s) to {query_fasta}.")
-    return QueryBundle(query_fasta=query_fasta.resolve(), source="protein_backbone_tracing", output_files=output_files)
+    source = (
+        "protein_patch_backbone_tracing"
+        if PROTEIN_TRACING_IMPLEMENTATION == "protein_patch"
+        else "protein_backbone_tracing"
+    )
+    return QueryBundle(query_fasta=query_fasta.resolve(), source=source, output_files=output_files)
